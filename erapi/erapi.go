@@ -1,35 +1,32 @@
 // Package erapi is the library behind the erapi command line:
-// the HTTP client, request shaping, and the typed data models for erapi.
+// the HTTP client, request shaping, and the typed data models for
+// the ExchangeRate-API (open.er-api.com).
 //
 // The Client here is the spine every command shares. It sets a real
 // User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// transient failures (429 and 5xx) that any public API throws under load.
 package erapi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to erapi. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
+// DefaultUserAgent identifies the client to ExchangeRate-API.
 const DefaultUserAgent = "erapi/dev (+https://github.com/tamnd/erapi-cli)"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at erapi.com; change it once you
-// know the real endpoints you want to read.
-const Host = "erapi.com"
+// Host is the site this client talks to.
+const Host = "open.er-api.com"
 
 // BaseURL is the root every request is built from.
 const BaseURL = "https://" + Host
 
-// Client talks to erapi over HTTP.
+// Client talks to open.er-api.com over HTTP.
 type Client struct {
 	HTTP      *http.Client
 	UserAgent string
@@ -40,13 +37,13 @@ type Client struct {
 	last time.Time
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
+// NewClient returns a Client with sensible defaults: a 30s timeout, a 1s
 // minimum gap between requests, and five retries on transient errors.
 func NewClient() *Client {
 	return &Client{
 		HTTP:      &http.Client{Timeout: 30 * time.Second},
 		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
+		Rate:      1 * time.Second,
 		Retries:   5,
 	}
 }
@@ -123,48 +120,65 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on erapi.com. It is a stand-in for the typed records you
-// will model from the real erapi endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `erapi cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
+// --- wire types ---
+
+// apiResponse is the JSON envelope returned by /v6/latest/{base}.
+type apiResponse struct {
+	Result        string             `json:"result"`
+	BaseCode      string             `json:"base_code"`
+	Rates         map[string]float64 `json:"rates"`
+	TimeLastUpdate string            `json:"time_last_update_utc"`
 }
 
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
+// --- output record types ---
+
+// Rate is one exchange rate entry: how many units of Currency you get for one
+// unit of Base.
+type Rate struct {
+	Base      string  `kit:"id" json:"base"`
+	Currency  string  `json:"currency"`
+	Rate      float64 `json:"rate"`
+	UpdatedAt string  `json:"updated_at"`
+}
+
+// Conversion records an amount converted from one currency to another.
+type Conversion struct {
+	Base      string  `kit:"id" json:"base"`
+	Target    string  `json:"target"`
+	Amount    float64 `json:"amount"`
+	Result    float64 `json:"result"`
+	Rate      float64 `json:"rate"`
+	UpdatedAt string  `json:"updated_at"`
+}
+
+// --- client methods ---
+
+// GetRates fetches the latest rates for base and returns one Rate per currency.
+func (c *Client) GetRates(ctx context.Context, base string, limit int) ([]*Rate, error) {
+	base = strings.ToUpper(strings.TrimSpace(base))
+	if base == "" {
+		base = "USD"
+	}
+	url := BaseURL + "/v6/latest/" + base
 	body, err := c.Get(ctx, url)
 	if err != nil {
 		return nil, err
 	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
-}
-
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
-		return nil, err
+	var resp apiResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode rates: %w", err)
 	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
+	if resp.Result != "success" {
+		return nil, fmt.Errorf("api error: result=%s", resp.Result)
+	}
+	var out []*Rate
+	for currency, rate := range resp.Rates {
+		out = append(out, &Rate{
+			Base:      resp.BaseCode,
+			Currency:  currency,
+			Rate:      rate,
+			UpdatedAt: resp.TimeLastUpdate,
+		})
 		if limit > 0 && len(out) >= limit {
 			break
 		}
@@ -172,29 +186,38 @@ func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page
 	return out, nil
 }
 
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
+// GetConversion fetches the rate for base→target and computes amount * rate.
+func (c *Client) GetConversion(ctx context.Context, base, target string, amount float64) (*Conversion, error) {
+	base = strings.ToUpper(strings.TrimSpace(base))
+	target = strings.ToUpper(strings.TrimSpace(target))
+	if base == "" {
+		base = "USD"
 	}
-	return out
-}
-
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
+	if target == "" {
+		target = "EUR"
 	}
-	return s
+	url := BaseURL + "/v6/latest/" + base
+	body, err := c.Get(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	var resp apiResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode rates: %w", err)
+	}
+	if resp.Result != "success" {
+		return nil, fmt.Errorf("api error: result=%s", resp.Result)
+	}
+	rate, ok := resp.Rates[target]
+	if !ok {
+		return nil, fmt.Errorf("unknown target currency: %s", target)
+	}
+	return &Conversion{
+		Base:      resp.BaseCode,
+		Target:    target,
+		Amount:    amount,
+		Result:    amount * rate,
+		Rate:      rate,
+		UpdatedAt: resp.TimeLastUpdate,
+	}, nil
 }

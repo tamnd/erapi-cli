@@ -25,9 +25,9 @@ func TestDomainInfo(t *testing.T) {
 
 func TestClassify(t *testing.T) {
 	cases := []struct{ in, typ, id string }{
-		{"wiki/Go", "page", "wiki/Go"},
-		{"/about/", "page", "about"},
-		{"https://" + Host + "/team/contact", "page", "team/contact"},
+		{"USD", "currency", "USD"},
+		{"eur", "currency", "EUR"},
+		{"jpy", "currency", "JPY"},
 	}
 	for _, tc := range cases {
 		typ, id, err := Domain{}.Classify(tc.in)
@@ -38,39 +38,57 @@ func TestClassify(t *testing.T) {
 	}
 }
 
-func TestLocate(t *testing.T) {
-	got, err := Domain{}.Locate("page", "wiki/Go")
-	want := "https://" + Host + "/wiki/Go"
-	if err != nil || got != want {
-		t.Errorf("Locate = (%q, %v), want (%q, nil)", got, err, want)
+func TestClassifyEmpty(t *testing.T) {
+	_, _, err := Domain{}.Classify("")
+	if err == nil {
+		t.Error("Classify(\"\") should return error")
 	}
 }
 
-// TestHostWiring mounts the driver in a kit Host (the runtime ant drives) and
-// checks the round trip: a record mints to its URI, its body is readable, and a
-// bare id resolves back to the same URI. The init in domain.go registers the
-// domain, so kit.Open finds it.
+func TestLocate(t *testing.T) {
+	got, err := Domain{}.Locate("currency", "USD")
+	if err != nil {
+		t.Fatalf("Locate: %v", err)
+	}
+	want := "https://www.exchangerate-api.com/docs/free"
+	if got != want {
+		t.Errorf("Locate = %q, want %q", got, want)
+	}
+}
+
+func TestLocateUnknownType(t *testing.T) {
+	_, err := Domain{}.Locate("page", "USD")
+	if err == nil {
+		t.Error("Locate(page, ...) should return error")
+	}
+}
+
+// TestHostWiring mounts the driver in a kit Host and checks the round trip.
 func TestHostWiring(t *testing.T) {
 	h, err := kit.Open()
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	p := &Page{ID: "wiki/Go", URL: "https://" + Host + "/wiki/Go", Title: "Go", Body: "Go is a language."}
-	u, err := h.Mint(p)
+	// Conversion is emitted by the Single convert op, so it is mintable.
+	conv := &Conversion{
+		Base:      "USD",
+		Target:    "EUR",
+		Amount:    1,
+		Result:    0.864531,
+		Rate:      0.864531,
+		UpdatedAt: "Sun, 14 Jun 2026 00:02:31 +0000",
+	}
+	u, err := h.Mint(conv)
 	if err != nil {
 		t.Fatalf("Mint: %v", err)
 	}
-	if want := "erapi://page/wiki/Go"; u.String() != want {
+	if want := "erapi://currency/USD"; u.String() != want {
 		t.Errorf("Mint = %q, want %q", u.String(), want)
 	}
 
-	if body, ok := h.Body(p); !ok || body == "" {
-		t.Errorf("Body = (%q, %v), want non-empty", body, ok)
-	}
-
-	got, err := h.ResolveOn("erapi", "about")
-	if err != nil || got.String() != "erapi://page/about" {
-		t.Errorf("ResolveOn = (%q, %v), want erapi://page/about", got.String(), err)
+	got, err := h.ResolveOn("erapi", "USD")
+	if err != nil || got.String() != "erapi://currency/USD" {
+		t.Errorf("ResolveOn = (%q, %v), want erapi://currency/USD", got.String(), err)
 	}
 }
