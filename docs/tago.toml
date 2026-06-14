@@ -1,0 +1,10 @@
+title       = "erapi"
+baseURL     = "https://erapi-cli.tamnd.com/"
+description = "A command line for erapi."
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/erapi-cli"
